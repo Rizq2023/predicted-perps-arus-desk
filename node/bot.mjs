@@ -156,11 +156,17 @@ async function placeSlice(symbol, side, notional, effect) {
   }
   console.log(
     `${clientOrderId} ${side} ${symbol} $${order.notional} -> ${current.status}` +
-      (current.avg_fill_price ? ` @ ${current.avg_fill_price}` : ""),
+      (current.avg_fill_price ? ` @ ${current.avg_fill_price}` : "") +
+      (current.reason ? ` (${current.reason})` : ""),
   );
-  if (current.status !== "filled") {
+  // The venue caps a market order by recent volume and cancels the
+  // remainder: a cancelled order with a filled quantity is a partial
+  // fill, not a failure. The caller re-reads the position and retries
+  // the rest in a smaller slice. Only a zero-fill refusal is fatal.
+  if (current.status !== "filled" && !(Number(current.filled_qty || 0) > 0)) {
     throw new Error(`order ${clientOrderId} ended ${current.status} ${current.reason || ""}`);
   }
+  current.partial = current.status !== "filled";
   return current;
 }
 
@@ -234,21 +240,36 @@ async function main() {
 
   let fills = 0;
   for (const [symbol, target] of targets) {
-    let delta = target - (held[symbol] || 0);
-    if (Math.abs(delta) < 0.01 * equity && target !== 0) {
-      console.log(`${symbol} already near target ${target.toFixed(0)}`);
-      continue;
-    }
-    while (Math.abs(delta) > 1) {
+    let symbolCap = MAX_SLICE * equity;
+    for (let attempt = 0; attempt < 40; attempt++) {
+      // Re-read the position each slice: partial fills (volume cap)
+      // move it by less than the order asked for.
+      const now = await api("/v1/positions");
+      const pos = (now.items || []).find((p) => p.symbol === symbol);
+      const value = pos ? Number(pos.qty) * Number(pos.mark_price || pos.avg_cost) : 0;
+      const delta = target - value;
+      if (Math.abs(delta) < 0.01 * equity && target !== 0) {
+        console.log(`${symbol} at ${value.toFixed(0)}, near target ${target.toFixed(0)}`);
+        break;
+      }
+      if (Math.abs(delta) <= 1) break;
       // Split the remainder evenly across the slices it needs, so no
-      // final slice can creep over the venue's 25%-of-equity cap.
+      // final slice can creep over the venue's 25%-of-equity cap, and
+      // never ask for more than this symbol's proven volume cap.
       const slicesLeft = Math.ceil(Math.abs(delta) / (MAX_SLICE * equity));
-      const slice = delta / slicesLeft;
+      let slice = delta / slicesLeft;
+      if (Math.abs(slice) > symbolCap) slice = Math.sign(delta) * symbolCap;
       const side = slice > 0 ? "buy" : "sell";
       const effect = target === 0 || Math.sign(delta) !== Math.sign(target) ? "close" : "open";
-      await placeSlice(symbol, side, Math.abs(slice), effect);
+      const result = await placeSlice(symbol, side, Math.abs(slice), effect);
       fills++;
-      delta -= slice;
+      if (result.partial) {
+        const filledNotional =
+          Number(result.filled_qty || 0) * Number(result.avg_fill_price || 0);
+        symbolCap = Math.max(500, Math.min(symbolCap / 2, filledNotional || symbolCap / 2));
+        console.log(`${symbol} partial fill; slice cap now $${symbolCap.toFixed(0)}`);
+        await new Promise((r) => setTimeout(r, 3000));
+      }
     }
   }
   console.log(`done: ${fills} orders, gross target ${((longs.length * LONG_WEIGHT + shorts.length * SHORT_WEIGHT) * 100).toFixed(0)}% net ${((longs.length * LONG_WEIGHT - shorts.length * SHORT_WEIGHT) * 100).toFixed(0)}%`);
