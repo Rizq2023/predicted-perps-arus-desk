@@ -1,9 +1,12 @@
 // Arus Perps Desk — 7-day momentum rotation on predicted.gg perpetuals.
 //
-// Book shape (locked): long the 4 strongest 7-day movers at 75% of equity
-// each, short the 4 weakest at 50% each. Gross 500%, net +100%.
-// Every order is sliced to at most 25% of equity, so opening the full book
-// takes 4x3 + 4x2 = 20 tagged fills. Daily profit lock at +9% and daily
+// Book shape (locked): long the 4 strongest 7-day movers at 74.7% of
+// equity each, short the 4 weakest at 49.8% each. Gross ~498%, net ~+100%.
+// Weights sit a hair under 75/50 because the venue refuses any single
+// order above 25% of *current* equity, and equity ticks down on fees
+// between slices: 3 slices of 24.9% open a long, 2 open a short, so the
+// full book still takes 4x3 + 4x2 = 20 tagged fills. Daily profit lock
+// at +9% and daily
 // stop at -5% flatten/skip trading; a funding guard refuses to pay more
 // than 0.05%/hour to hold a side.
 //
@@ -17,9 +20,9 @@ import { join } from "node:path";
 import { execSync } from "node:child_process";
 
 const API = "https://api.predicted.gg";
-const LONG_WEIGHT = 0.75;
-const SHORT_WEIGHT = 0.5;
-const MAX_SLICE = 0.25; // of equity, per order
+const LONG_WEIGHT = 0.747;
+const SHORT_WEIGHT = 0.498;
+const MAX_SLICE = 0.249; // of equity, per order (venue cap is 25%)
 const DAILY_LOCK = 0.09;
 const DAILY_STOP = -0.05;
 const FUNDING_CAP = 0.0005; // 0.05% per hour
@@ -237,7 +240,10 @@ async function main() {
       continue;
     }
     while (Math.abs(delta) > 1) {
-      const slice = Math.sign(delta) * Math.min(Math.abs(delta), MAX_SLICE * equity);
+      // Split the remainder evenly across the slices it needs, so no
+      // final slice can creep over the venue's 25%-of-equity cap.
+      const slicesLeft = Math.ceil(Math.abs(delta) / (MAX_SLICE * equity));
+      const slice = delta / slicesLeft;
       const side = slice > 0 ? "buy" : "sell";
       const effect = target === 0 || Math.sign(delta) !== Math.sign(target) ? "close" : "open";
       await placeSlice(symbol, side, Math.abs(slice), effect);
